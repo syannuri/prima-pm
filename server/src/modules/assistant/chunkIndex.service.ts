@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { prisma } from '../../lib/prisma.js';
 import { getTenantStore } from '../../lib/tenant/context.js';
 import { embeddingModel, getEmbedder } from '../../lib/embeddings.js';
+import { pgvectorAvailable, toVectorLiteral } from '../../lib/pgvector.js';
 import { buildProjectChunks } from './chunking.service.js';
 
 // RAG v2 — chunk indexing. Keeps a project's ChunkEmbedding rows in sync with its live content:
@@ -55,5 +56,34 @@ export async function reindexProject(projectId: string): Promise<ReindexResult> 
     }
   }
 
+  // P4: keep the native pgvector column in sync. It's a derived cache of `vector`, so backfill any row
+  // missing it straight from the stored JSON (no extra Voyage calls) — covers both the rows just
+  // (re)embedded above AND legacy rows written before pgvector was available. No-op when the extension
+  // isn't installed (the brute-force fallback over `vector` keeps retrieval working).
+  if (await pgvectorAvailable()) await syncPgVectors(projectId, tenantId);
+
   return { indexed: stale.length, deleted: toDelete.length, total: chunks.length };
+}
+
+// Copy the JSON `vector` into the native `embedding vector(1024)` column for this project's rows that
+// don't have it yet. Raw SQL (the column is a Prisma `Unsupported` type); scoped by projectId (+ the
+// row's tenantId for defense-in-depth, since raw SQL bypasses the tenant extension).
+async function syncPgVectors(projectId: string, tenantId: string | null): Promise<void> {
+  const rows = await prisma.$queryRawUnsafe<{ id: string; vector: unknown }[]>(
+    'SELECT id, vector FROM "ChunkEmbedding" WHERE "projectId" = $1 AND embedding IS NULL',
+    projectId,
+  );
+  for (const r of rows) {
+    const vec = Array.isArray(r.vector) ? (r.vector as number[]) : [];
+    if (vec.length === 0) continue;
+    // Best-effort per row: a vector whose width ≠ the column's (e.g. a test embedder, or a model
+    // swapped without the matching column migration) just stays on the brute-force fallback — it must
+    // never break indexing. The derived cache is allowed to be partially populated.
+    try {
+      await prisma.$executeRawUnsafe(
+        `UPDATE "ChunkEmbedding" SET embedding = $1::vector WHERE id = $2${tenantId ? ' AND "tenantId" = $3' : ''}`,
+        toVectorLiteral(vec), r.id, ...(tenantId ? [tenantId] : []),
+      );
+    } catch { /* dimension mismatch / transient → leave embedding NULL, fall back to brute-force */ }
+  }
 }
