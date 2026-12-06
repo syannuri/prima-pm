@@ -1440,7 +1440,12 @@ model ChunkEmbedding {
   text       String // the chunk text that was embedded
   model      String // embedding model id the vector was produced with
   docHash    String // sha256(model\ntext); changed ⇒ re-embed
-  vector     Json // number[] embedding
+  vector     Json // number[] embedding — brute-force cosine FALLBACK when pgvector is unavailable
+  // P4: native pgvector copy of `vector` for in-DB ANN (HNSW, cosine). Nullable + not Prisma-typed
+  // (Unsupported) → written/read via raw SQL; retrieval falls back to brute-force over `vector` when
+  // the extension is absent (e.g. VPS before pgvector is installed) or a row isn't backfilled yet.
+  // Dimension PINNED to voyage-3's 1024 — switching to a model of another width needs a column change.
+  embedding  Unsupported("vector(1024)")?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

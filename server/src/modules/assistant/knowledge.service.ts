@@ -1,5 +1,7 @@
 import { prisma } from '../../lib/prisma.js';
+import { getTenantStore } from '../../lib/tenant/context.js';
 import { embeddingsEnabled, getEmbedder, cosine } from '../../lib/embeddings.js';
+import { pgvectorAvailable, toVectorLiteral } from '../../lib/pgvector.js';
 import { buildProjectChunks } from './chunking.service.js';
 import { reindexProject } from './chunkIndex.service.js';
 
@@ -55,16 +57,54 @@ export async function retrieveChunks(query: string, projectIds: string[], opts?:
 }
 
 async function semanticRetrieve(q: string, projectIds: string[], k: number): Promise<ChunkHit[]> {
-  // Freshen each accessible project's chunks (re-embeds only changed chunks; cheap when warm).
+  // Freshen each accessible project's chunks (re-embeds only changed chunks; cheap when warm). This
+  // also syncs the native pgvector column, so the ANN path below has data to rank.
   await mapLimit(projectIds, REINDEX_CONCURRENCY, (pid) => reindexProject(pid));
 
+  const [qVec] = await getEmbedder().embed([q]);
+  // Fast path: rank in-DB via the HNSW index (no loading every chunk vector into Node). Fall back to
+  // brute-force if the extension is absent, the ANN query errors, OR it finds nothing — an empty ANN
+  // result can also mean the rows aren't in the embedding column yet (a width mismatch, or pre-backfill
+  // / pgvector just installed), so we re-check over the JSON vectors to stay correct. When embeddings
+  // are populated and something matches, ANN returns directly and no vectors are loaded into Node.
+  if (await pgvectorAvailable()) {
+    try {
+      const hits = await annRetrieve(qVec, projectIds, k);
+      if (hits.length > 0) return hits;
+    } catch { /* fall through to brute-force */ }
+  }
+  return bruteForceRetrieve(qVec, projectIds, k);
+}
+
+// In-DB approximate-nearest-neighbour over the pgvector column. Raw SQL (the column is a Prisma
+// `Unsupported` type + the `<=>` cosine operator has no query-builder support). ⚠️ raw SQL bypasses the
+// tenant extension → scope EXPLICITLY by the caller's accessible projectIds (already tenant-bounded)
+// AND the active tenantId when present. `<=>` is cosine DISTANCE; similarity = 1 - distance.
+async function annRetrieve(qVec: number[], projectIds: string[], k: number): Promise<ChunkHit[]> {
+  const tid = getTenantStore()?.tenantId ?? null;
+  const qLit = toVectorLiteral(qVec);
+  const rows = await prisma.$queryRawUnsafe<{ code: string; source: string; entityType: string; entityId: string; text: string; score: number }[]>(
+    `SELECT code, source, "entityType", "entityId", text, 1 - (embedding <=> $1::vector) AS score
+       FROM "ChunkEmbedding"
+      WHERE "projectId" = ANY($2::text[]) AND embedding IS NOT NULL${tid ? ' AND "tenantId" = $4' : ''}
+      ORDER BY embedding <=> $1::vector
+      LIMIT $3`,
+    qLit, projectIds, k, ...(tid ? [tid] : []),
+  );
+  // ORDER BY already returns the k nearest; drop anything below the relevance floor (same as brute-force).
+  return rows
+    .map((r) => ({ ...r, score: Number(r.score) }))
+    .filter((r) => r.score >= MIN_SCORE);
+}
+
+// Fallback: load the cached vectors and rank with Node cosine. Fine at small scale; the pgvector path
+// above avoids loading every vector once the extension is installed.
+async function bruteForceRetrieve(qVec: number[], projectIds: string[], k: number): Promise<ChunkHit[]> {
   const rows = await prisma.chunkEmbedding.findMany({
     where: { projectId: { in: projectIds } },
     select: { code: true, source: true, entityType: true, entityId: true, text: true, vector: true },
   });
   if (rows.length === 0) return [];
-
-  const [qVec] = await getEmbedder().embed([q]);
   return rows
     .map((r) => ({ r, score: cosine(qVec, (r.vector as unknown as number[]) ?? []) }))
     .filter((s) => s.score >= MIN_SCORE)
