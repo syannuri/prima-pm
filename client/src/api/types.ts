@@ -1028,6 +1028,7 @@ export interface AiSettings {
   enabled: boolean;
   actionsEnabled: boolean;
   autopilotEnabled: boolean;
+  programAutopilotEnabled: boolean;
   proactiveEnabled: boolean;
   proactiveRealtime: boolean;
   memoryEnabled: boolean;
