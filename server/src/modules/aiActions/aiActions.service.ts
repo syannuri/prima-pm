@@ -38,11 +38,19 @@ export const AI_ACTION_TYPES = [
   'CREATE_COST_ITEM', 'GENERATE_COST_BUDGET',
   // Autopilot (multi-step) — one ordered PLAN of several of the above actions, run as one unit.
   'EXECUTE_PLAN',
+  // Program/portfolio autopilot (Phase 3) — one ordered PLAN whose steps may touch SEVERAL projects of
+  // a program, run as one unit and cleared by ONE union approval.
+  'EXECUTE_PROGRAM_PLAN',
 ] as const;
 export type AiActionType = (typeof AI_ACTION_TYPES)[number];
 
-// The action types a plan STEP may hold — every action except EXECUTE_PLAN itself (no nesting).
-export const PLAN_STEP_TYPES = AI_ACTION_TYPES.filter((t) => t !== 'EXECUTE_PLAN') as Exclude<AiActionType, 'EXECUTE_PLAN'>[];
+// The action types a plan STEP may hold — every action except the two plan wrappers themselves (a
+// plan, single- or multi-project, can never nest another plan).
+const PLAN_WRAPPER_TYPES = ['EXECUTE_PLAN', 'EXECUTE_PROGRAM_PLAN'] as const;
+type PlanWrapperType = (typeof PLAN_WRAPPER_TYPES)[number];
+export const PLAN_STEP_TYPES = AI_ACTION_TYPES.filter(
+  (t) => !(PLAN_WRAPPER_TYPES as readonly string[]).includes(t),
+) as Exclude<AiActionType, PlanWrapperType>[];
 export type PlanStepType = (typeof PLAN_STEP_TYPES)[number];
 
 const MS_PER_DAY = 86_400_000;
@@ -283,6 +291,54 @@ function planIsAllScheduleFamily(params: unknown): boolean {
   return parsed.data.steps.every((s) => DIRECT_APPLY_WHEN_UNLOCKED.has(s.actionType as AiActionType));
 }
 
+// ---- Program/portfolio autopilot (Phase 3) -------------------------------------------------------
+
+// One step of a PROGRAM plan: a single-project step (the SAME whitelisted actions + narrow param
+// schemas as EXECUTE_PLAN) but tagged with the project it runs against, so one plan can fan across
+// several projects of a program. params is kept raw and RE-PARSED by the executor, identically to a
+// single action.
+const programPlanStepSchema = z.object({
+  projectId: z.string().min(1),
+  actionType: z.enum(PLAN_STEP_TYPES as [PlanStepType, ...PlanStepType[]]),
+  params: z.unknown(),
+  rationale: z.string().max(2000).optional(),
+}).superRefine((step, ctx) => {
+  const parsed = STEP_PARAM_SCHEMAS[step.actionType].safeParse(step.params);
+  if (!parsed.success) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['params'], message: `invalid parameters for ${step.actionType}` });
+  }
+});
+export type ProgramPlanStep = z.infer<typeof programPlanStepSchema>;
+
+// A program plan spans projects, so allow more steps than a single-project plan — but still bounded so
+// one approval can't fan out into an unbounded batch of writes / per-project re-baselines.
+const MAX_PROGRAM_PLAN_STEPS = 24;
+
+// A whole program/portfolio plan: a goal + the anchoring program + 1..MAX ordered cross-project steps.
+// Stored verbatim in the proposal params; the executor groups steps by project and runs each group in
+// order (stop-on-first-failure).
+const executeProgramPlanParams = z.object({
+  goal: z.string().min(3).max(400),
+  programId: z.string().min(1),
+  steps: z.array(programPlanStepSchema).min(1).max(MAX_PROGRAM_PLAN_STEPS),
+});
+export type ExecuteProgramPlanParams = z.infer<typeof executeProgramPlanParams>;
+
+// The distinct, de-duplicated project ids a validated program plan touches (preserves first-seen
+// order). Drives union approval routing (Fase 2) and per-project execution grouping (Fase 3).
+export function programPlanTouchedProjectIds(params: unknown): string[] {
+  const parsed = executeProgramPlanParams.safeParse(params);
+  if (!parsed.success) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const s of parsed.data.steps) {
+    if (seen.has(s.projectId)) continue;
+    seen.add(s.projectId);
+    out.push(s.projectId);
+  }
+  return out;
+}
+
 // ---- The action registry: schema + human describe + audited executor -----------------------------
 
 interface ActionDef<P> {
@@ -504,6 +560,54 @@ const REGISTRY: Record<AiActionType, ActionDef<any>> = {
       }
     },
   },
+  // Program/portfolio autopilot (multi-PROJECT): run an ordered plan whose steps span several projects
+  // of a program as ONE unit. Steps are grouped by project (preserving the plan's order within each
+  // project) and each project's group runs in sequence; a group that touches the schedule on a LOCKED
+  // project is wrapped in THAT project's own single controlled re-baseline. Stop-on-first-failure — the
+  // first failing step aborts the whole plan and its project + 1-based index/type surface in the error
+  // (→ failureNote). Earlier steps stay applied (per-call transaction model, as EXECUTE_PLAN). ALWAYS
+  // routes to approval (never direct-applies), so a human still signs off on a cross-project batch.
+  EXECUTE_PROGRAM_PLAN: {
+    schema: executeProgramPlanParams,
+    describe: async (p: ExecuteProgramPlanParams) => {
+      const projects = programPlanTouchedProjectIds(p);
+      return `an AI program autopilot plan: "${p.goal}" (${p.steps.length} step${p.steps.length === 1 ? '' : 's'} across ${projects.length} project${projects.length === 1 ? '' : 's'})`;
+    },
+    execute: async (_anchorProjectId, p: ExecuteProgramPlanParams, actorId) => {
+      // Group steps by project, preserving each step's 1-based index within the whole plan (for error
+      // messages) and the plan's order within a project.
+      const byProject = new Map<string, { idx: number; step: ProgramPlanStep }[]>();
+      p.steps.forEach((step, idx) => {
+        const arr = byProject.get(step.projectId) ?? [];
+        arr.push({ idx, step });
+        byProject.set(step.projectId, arr);
+      });
+      for (const projectId of programPlanTouchedProjectIds(p)) {
+        const group = byProject.get(projectId) ?? [];
+        const proj = await prisma.project.findFirst({ where: { id: projectId }, select: { code: true, name: true } });
+        const plabel = proj?.code ?? proj?.name ?? projectId;
+        const runGroup = async () => {
+          for (const { idx, step } of group) {
+            const def = actionDef(step.actionType); // never a plan wrapper — the step schema forbids nesting
+            const parsed = def.schema.safeParse(step.params);
+            if (!parsed.success) throw new Error(`[${plabel}] step ${idx + 1}/${p.steps.length} (${step.actionType}): invalid parameters`);
+            try {
+              await def.execute(projectId, parsed.data, actorId);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'execution failed';
+              throw new Error(`[${plabel}] step ${idx + 1}/${p.steps.length} (${step.actionType}): ${msg}`);
+            }
+          }
+        };
+        const hasScheduleStep = group.some(({ step }) => DIRECT_APPLY_WHEN_UNLOCKED.has(step.actionType as AiActionType));
+        if (hasScheduleStep && (await isBaselineLocked(projectId))) {
+          await runWithControlledRebaseline(projectId, `AI program plan (approved): ${p.goal}`.slice(0, 180), actorId, runGroup);
+        } else {
+          await runGroup();
+        }
+      }
+    },
+  },
 };
 
 function actionDef(actionType: string): ActionDef<unknown> {
@@ -547,6 +651,12 @@ function describeRow(actionType: string, params: unknown): string {
       const steps = Array.isArray(p.steps) ? p.steps.length : 0;
       const goal = typeof p.goal === 'string' ? p.goal : 'a goal';
       return `run an autopilot plan for "${goal}" (${steps} step${steps === 1 ? '' : 's'})`;
+    }
+    case 'EXECUTE_PROGRAM_PLAN': {
+      const stepsArr = Array.isArray(p.steps) ? (p.steps as { projectId?: unknown }[]) : [];
+      const projects = new Set(stepsArr.map((s) => s.projectId).filter(Boolean)).size;
+      const goal = typeof p.goal === 'string' ? p.goal : 'a goal';
+      return `run a program autopilot plan for "${goal}" (${stepsArr.length} step${stepsArr.length === 1 ? '' : 's'} across ${projects} project${projects === 1 ? '' : 's'})`;
     }
     default: return 'an AI-proposed action';
   }
@@ -608,6 +718,35 @@ async function assertAutopilotEnabled(projectId: string): Promise<void> {
   }
 }
 
+// Program/portfolio autopilot (Phase 3) needs its OWN opt-in on TOP of the autopilot consent — the
+// strongest gate, since one approval can drive writes across several projects at once. Keyed on the
+// plan's anchor project (its tenant); per-project membership is enforced when the plan is proposed.
+export async function aiProgramAutopilotAvailableForProject(projectId: string): Promise<boolean> {
+  if (!(await aiAutopilotAvailableForProject(projectId))) return false;
+  const proj = await prisma.project.findFirst({
+    where: { id: projectId, deletedAt: null },
+    select: { tenantId: true, tenant: { select: { aiProgramAutopilotEnabled: true } } },
+  });
+  if (!proj) return false;
+  const hasTenant = Boolean(getTenantStore()?.tenantId || proj.tenantId);
+  return hasTenant ? proj.tenant?.aiProgramAutopilotEnabled === true : true;
+}
+
+// Gate a program plan: it must clear the action gate, the autopilot opt-in, AND the program-autopilot
+// opt-in. 503 (env) / 403 (tenant).
+async function assertProgramAutopilotEnabled(projectId: string): Promise<void> {
+  await assertAutopilotEnabled(projectId); // env + aiActionsEnabled + aiAutopilotEnabled
+  const proj = await prisma.project.findFirst({
+    where: { id: projectId, deletedAt: null },
+    select: { tenantId: true, tenant: { select: { aiProgramAutopilotEnabled: true } } },
+  });
+  if (!proj) throw NotFound('Project not found');
+  const hasTenant = Boolean(getTenantStore()?.tenantId || proj.tenantId);
+  if (hasTenant && proj.tenant?.aiProgramAutopilotEnabled !== true) {
+    throw Forbidden('Program Autopilot AI belum diaktifkan untuk workspace ini.');
+  }
+}
+
 // ---- Default routing ----------------------------------------------------------------------------
 
 // If no AI_ACTION workflow is configured, seed a sensible default so proposals are usable out of the
@@ -652,6 +791,9 @@ export async function isBaselineLocked(projectId: string): Promise<boolean> {
 //   routed=true   → it landed in an approver's inbox (awaiting a human decision)
 //   both false    → stored PENDING but no approver was resolvable (a human must fix the workflow)
 export async function proposeAction(input: ProposeInput, actorId: string): Promise<ProposeResult> {
+  // A program/portfolio plan spans projects and must go through proposeProgramPlan (program-membership
+  // validation + anchor + union routing) — never this single-project path.
+  if (input.actionType === 'EXECUTE_PROGRAM_PLAN') throw BadRequest('A program plan must be proposed via the program-plan path');
   // A multi-step plan needs the stronger autopilot consent; every other action needs the action gate.
   if (input.actionType === 'EXECUTE_PLAN') await assertAutopilotEnabled(input.projectId);
   else await assertActionsEnabled(input.projectId);
@@ -691,6 +833,65 @@ export async function proposeAction(input: ProposeInput, actorId: string): Promi
     // No AI_ACTION workflow matched → seed the default and route once more.
     await ensureAiActionWorkflow(actorId);
     started = await startApproval({ entityType: 'AI_ACTION', entityId: proposal.id, projectId: input.projectId, payload }, actorId);
+  }
+  return { id: proposal.id, routed: Boolean(started), applied: false };
+}
+
+export interface ProposeProgramPlanInput {
+  programId: string;
+  goal: string;
+  steps: unknown; // raw program-plan steps; validated here against executeProgramPlanParams
+  rationale?: string | null;
+  confidence?: string | null;
+}
+
+// Validate + persist a PROGRAM plan, then ALWAYS route it to ONE union approval — a cross-project
+// batch never direct-applies, so a human still signs off even when every touched baseline is open.
+// The proposal is filed under an anchor project (the first touched project, for the FK + per-project
+// surfaces) but scoped to the program; its approval reaches the PM of EVERY touched project (union
+// routing in approval.service). Every touched project must belong to the named program. prisma is
+// tenant-scoped (fail-closed), so the program + projects are auto-bounded to the active workspace.
+export async function proposeProgramPlan(input: ProposeProgramPlanInput, actorId: string): Promise<ProposeResult> {
+  const parsed = executeProgramPlanParams.safeParse({ goal: input.goal, programId: input.programId, steps: input.steps });
+  if (!parsed.success) throw BadRequest('AI program plan parameters are invalid', parsed.error.flatten());
+  const plan = parsed.data;
+  const touched = programPlanTouchedProjectIds(plan);
+  if (touched.length === 0) throw BadRequest('A program plan must touch at least one project');
+
+  // Gate on the anchor (first touched project) before any further lookups — fail fast on consent.
+  const anchorProjectId = touched[0];
+  await assertProgramAutopilotEnabled(anchorProjectId);
+
+  // The program must exist (not archived) and EVERY touched project must belong to it.
+  const program = await prisma.program.findFirst({ where: { id: plan.programId, archivedAt: null }, select: { id: true } });
+  if (!program) throw NotFound('Program not found');
+  const members = await prisma.project.findMany({
+    where: { id: { in: touched }, programId: plan.programId, deletedAt: null },
+    select: { id: true },
+  });
+  const memberSet = new Set(members.map((m) => m.id));
+  const stray = touched.filter((id) => !memberSet.has(id));
+  if (stray.length) throw BadRequest(`A plan step targets a project not in this program: ${stray.join(', ')}`);
+
+  const proposal = await prisma.aiActionProposal.create({
+    data: {
+      projectId: anchorProjectId,
+      programId: plan.programId,
+      actionType: 'EXECUTE_PROGRAM_PLAN',
+      params: plan as object,
+      rationale: input.rationale ?? null,
+      confidence: input.confidence ?? null,
+      proposedById: actorId,
+      status: 'PENDING',
+    },
+  });
+
+  const payload = { actionType: 'EXECUTE_PROGRAM_PLAN', params: plan, rationale: input.rationale ?? null, requestedById: actorId };
+  let started = await startApproval({ entityType: 'AI_ACTION', entityId: proposal.id, projectId: anchorProjectId, payload }, actorId);
+  if (!started) {
+    // No AI_ACTION workflow matched → seed the default and route once more.
+    await ensureAiActionWorkflow(actorId);
+    started = await startApproval({ entityType: 'AI_ACTION', entityId: proposal.id, projectId: anchorProjectId, payload }, actorId);
   }
   return { id: proposal.id, routed: Boolean(started), applied: false };
 }

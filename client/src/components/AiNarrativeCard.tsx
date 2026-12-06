@@ -17,6 +17,8 @@ const CARD_T = {
     actDesc1: 'AI dapat mengusulkan perubahan (buat risiko, update progress, draft CR, rapikan jadwal). Usulan', actDesc2: ' tidak pernah berjalan otomatis', actDesc3: ' — selalu lewat approval dulu.',
     autoTitle: 'Autopilot: rencana multi-langkah (perlu persetujuan)', autoOn: 'Autopilot diaktifkan', autoOff: 'Autopilot dimatikan', autoAria: 'Izinkan autopilot AI',
     autoDesc1: 'Anett dapat menyusun SATU tujuan menjadi rencana berurutan berisi beberapa aksi lalu menjalankannya sebagai satu kesatuan. Untuk proyek aktif seluruh rencana', autoDesc2: ' lewat satu approval', autoDesc3: ' dulu. Perlu “Aksi AI” aktif.',
+    progTitle: 'Autopilot program (lintas proyek, perlu persetujuan)', progOn: 'Autopilot program diaktifkan', progOff: 'Autopilot program dimatikan', progAria: 'Izinkan autopilot program AI',
+    progDesc1: 'Anett dapat menyusun SATU rencana yang menyentuh beberapa proyek dalam satu program, dijalankan sebagai satu kesatuan lewat', progDesc2: ' satu approval gabungan', progDesc3: ' (PM tiap proyek tersentuh). Perlu “Autopilot” aktif.',
     proTitle: 'Draft status mingguan otomatis (proaktif)', proOn: 'Draft mingguan otomatis diaktifkan', proOff: 'Draft mingguan otomatis dimatikan', proAria: 'Draft status mingguan otomatis',
     proDesc1: 'Setiap minggu AI menyusun draft narasi status + sinyal prediktif untuk tiap proyek aktif, muncul di', proDescReports: ' Reports', proDesc2: ' untuk ditinjau PM. ', proDescNever: 'Tidak pernah terbit otomatis', proDesc3: '.',
     rtTitle: 'Proaktif real-time (berbasis kejadian)', rtOn: 'Proaktif real-time diaktifkan', rtOff: 'Proaktif real-time dimatikan', rtAria: 'Proaktif real-time berbasis kejadian',
@@ -36,6 +38,8 @@ const CARD_T = {
     actDesc1: 'AI can propose changes (create risk, update progress, draft CR, tidy schedule). Proposals', actDesc2: ' never run automatically', actDesc3: ' — always via approval first.',
     autoTitle: 'Autopilot: multi-step plans (needs approval)', autoOn: 'Autopilot enabled', autoOff: 'Autopilot disabled', autoAria: 'Allow AI autopilot',
     autoDesc1: 'Anett can turn ONE goal into an ordered plan of several actions and run them as one unit. On an active project the whole plan', autoDesc2: ' goes through one approval', autoDesc3: ' first. Requires “AI actions” on.',
+    progTitle: 'Program autopilot (cross-project, needs approval)', progOn: 'Program autopilot enabled', progOff: 'Program autopilot disabled', progAria: 'Allow AI program autopilot',
+    progDesc1: 'Anett can compose ONE plan that spans several projects of a program and run it as one unit via', progDesc2: ' one union approval', progDesc3: ' (the PM of every touched project). Requires “Autopilot” on.',
     proTitle: 'Automatic weekly status draft (proactive)', proOn: 'Weekly auto-draft enabled', proOff: 'Weekly auto-draft disabled', proAria: 'Automatic weekly status draft',
     proDesc1: 'Each week AI drafts a status narrative + predictive signals for every active project, surfaced in', proDescReports: ' Reports', proDesc2: ' for the PM to review. ', proDescNever: 'Never published automatically', proDesc3: '.',
     rtTitle: 'Real-time proactive (event-driven)', rtOn: 'Real-time proactive enabled', rtOff: 'Real-time proactive disabled', rtAria: 'Event-driven real-time proactive',
@@ -61,13 +65,14 @@ export default function AiNarrativeCard() {
     queryFn: () => api.get<AiSettings>('/ai-settings'),
   });
   const save = useMutation({
-    mutationFn: (patch: { enabled?: boolean; actionsEnabled?: boolean; autopilotEnabled?: boolean; proactiveEnabled?: boolean; proactiveRealtime?: boolean; memoryEnabled?: boolean; voiceEnabled?: boolean }) => api.patch<AiSettings>('/ai-settings', patch),
+    mutationFn: (patch: { enabled?: boolean; actionsEnabled?: boolean; autopilotEnabled?: boolean; programAutopilotEnabled?: boolean; proactiveEnabled?: boolean; proactiveRealtime?: boolean; memoryEnabled?: boolean; voiceEnabled?: boolean }) => api.patch<AiSettings>('/ai-settings', patch),
     onSuccess: (s, patch) => {
       qc.setQueryData(['ai-settings'], s);
       if (patch.voiceEnabled !== undefined) toast.success(s.voiceEnabled ? t.voiceOn : t.voiceOff);
       else if (patch.memoryEnabled !== undefined) toast.success(s.memoryEnabled ? t.memOn : t.memOff);
       else if (patch.proactiveRealtime !== undefined) toast.success(s.proactiveRealtime ? t.rtOn : t.rtOff);
       else if (patch.proactiveEnabled !== undefined) toast.success(s.proactiveEnabled ? t.proOn : t.proOff);
+      else if (patch.programAutopilotEnabled !== undefined) toast.success(s.programAutopilotEnabled ? t.progOn : t.progOff);
       else if (patch.autopilotEnabled !== undefined) toast.success(s.autopilotEnabled ? t.autoOn : t.autoOff);
       else if (patch.actionsEnabled !== undefined) toast.success(s.actionsEnabled ? t.actOn : t.actOff);
       else toast.success(s.enabled ? t.narrOn : t.narrOff);
@@ -128,6 +133,24 @@ export default function AiNarrativeCard() {
               onChange={(v) => save.mutate({ autopilotEnabled: v })}
               disabled={!data.configured || !data.actionsEnabled || save.isPending}
               label={t.autoAria}
+            />
+          </div>
+
+          {/* Program/portfolio autopilot (Phase 3) — the STRONGEST opt-in ON TOP of "Autopilot": lets
+              Anett run ONE plan whose steps span several projects of a program, cleared by one union
+              approval. Disabled unless Autopilot is on (it rides on that gate). */}
+          <div className="mt-4 flex items-start justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
+            <div>
+              <div className="text-sm font-medium text-slate-800 dark:text-slate-100">{t.progTitle}</div>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {t.progDesc1}<span className="font-medium">{t.progDesc2}</span>{t.progDesc3}
+              </p>
+            </div>
+            <Toggle
+              checked={data.programAutopilotEnabled}
+              onChange={(v) => save.mutate({ programAutopilotEnabled: v })}
+              disabled={!data.configured || !data.actionsEnabled || !data.autopilotEnabled || save.isPending}
+              label={t.progAria}
             />
           </div>
 

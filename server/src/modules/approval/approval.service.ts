@@ -206,7 +206,23 @@ async function emailUserIds(userIds: string[], mail: RenderedMail): Promise<void
 
 // Resolve a step's approvers to concrete, de-duplicated user ids for the CURRENT state of the tenant
 // and project (roles → members holding them, USER → the id, PROJECT_PM → the project's PM).
-async function resolveStepApproverIds(step: StepWithApprovers, projectId: string): Promise<string[]> {
+// For an AI program-plan proposal the approval must reach the PM of EVERY project the plan touches,
+// not only the anchor project it is filed under. Pull those extra project ids straight from the
+// stored approval payload — a generic shape read (payload.params.steps[].projectId), so this stays
+// free of any dependency on the aiActions module. Empty for every other entity/payload.
+function extraPmProjectIdsFromPayload(payload: unknown): string[] {
+  const p = payload as { actionType?: unknown; params?: { steps?: unknown } } | null;
+  if (!p || p.actionType !== 'EXECUTE_PROGRAM_PLAN') return [];
+  const steps = Array.isArray(p.params?.steps) ? (p.params!.steps as { projectId?: unknown }[]) : [];
+  const out = new Set<string>();
+  for (const s of steps) if (typeof s.projectId === 'string' && s.projectId) out.add(s.projectId);
+  return [...out];
+}
+
+// `extraProjectIds` widens the PROJECT_PM resolution to additional projects: an AI program/portfolio
+// plan is filed under one anchor project but must reach the PM of EVERY project its steps touch, so
+// one union approval (ANY) covers the whole cross-project batch (Phase 3). Empty for ordinary items.
+async function resolveStepApproverIds(step: StepWithApprovers, projectId: string, extraProjectIds: string[] = []): Promise<string[]> {
   const ids = new Set<string>();
   const roles: Role[] = [];
   let needPm = false;
@@ -217,8 +233,9 @@ async function resolveStepApproverIds(step: StepWithApprovers, projectId: string
   }
   if (roles.length) (await tenantMemberUserIds(roles)).forEach((id) => ids.add(id));
   if (needPm) {
-    const p = await prisma.project.findUnique({ where: { id: projectId }, select: { pmUserId: true } });
-    if (p?.pmUserId) ids.add(p.pmUserId);
+    const pmProjectIds = [...new Set([projectId, ...extraProjectIds])];
+    const projects = await prisma.project.findMany({ where: { id: { in: pmProjectIds } }, select: { pmUserId: true } });
+    for (const p of projects) if (p.pmUserId) ids.add(p.pmUserId);
   }
   // Expand with active delegations (Phase 2b): anyone a resolved approver has delegated to may also
   // act on their behalf. One query over the base set; expired delegations are ignored.
@@ -233,8 +250,8 @@ async function resolveStepApproverIds(step: StepWithApprovers, projectId: string
   return [...ids];
 }
 
-async function notifyStepApprovers(ref: EntityRef, step: StepWithApprovers, excludeUserId: string | null) {
-  const ids = (await resolveStepApproverIds(step, ref.projectId)).filter((id) => id !== excludeUserId);
+async function notifyStepApprovers(ref: EntityRef, step: StepWithApprovers, excludeUserId: string | null, extraProjectIds: string[] = []) {
+  const ids = (await resolveStepApproverIds(step, ref.projectId, extraProjectIds)).filter((id) => id !== excludeUserId);
   if (!ids.length) return;
   const [project, label] = await Promise.all([
     prisma.project.findUnique({ where: { id: ref.projectId }, select: { name: true, code: true } }),
@@ -287,15 +304,17 @@ async function routeFrom(
   // human-in-the-loop approver, so on the initial routing we notify them too (they get no
   // separate receipt, and the whole point is that their click executes the AI's draft).
   includeActorInNotify = false,
+  // Extra projects whose PM must also be an approver (AI program plan — union routing). Empty otherwise.
+  extraProjectIds: string[] = [],
 ): Promise<'PENDING' | 'APPROVED'> {
   for (const step of workflow.steps) {
     if (step.order < fromOrder) continue;
-    const eligible = await resolveStepApproverIds(step, ref.projectId);
+    const eligible = await resolveStepApproverIds(step, ref.projectId, extraProjectIds);
     if (eligible.length === 0) continue; // empty step → skip
     // Set (or clear) the SLA deadline for the new current step, and reset the escalation flag.
     const dueAt = step.slaHours ? new Date(Date.now() + step.slaHours * 3_600_000) : null;
     await prisma.approvalRequest.update({ where: { id: ref.id }, data: { currentOrder: step.order, dueAt, escalatedAt: null } });
-    await notifyStepApprovers(ref, step, includeActorInNotify ? null : actorId);
+    await notifyStepApprovers(ref, step, includeActorInNotify ? null : actorId, extraProjectIds);
     return 'PENDING';
   }
   await finalize(ref, 'APPROVED', actorId, opts);
@@ -398,9 +417,11 @@ export async function startApproval(
 ) {
   const workflow = await resolveWorkflow(ref.entityType, ref.matchCtx ?? null);
   if (!workflow) return null;
+  // AI program plan: union-route to the PM of every touched project, not only the anchor project.
+  const extraProjectIds = extraPmProjectIdsFromPayload(ref.payload);
   let anyActionable = false;
   for (const s of workflow.steps) {
-    if ((await resolveStepApproverIds(s, ref.projectId)).length) { anyActionable = true; break; }
+    if ((await resolveStepApproverIds(s, ref.projectId, extraProjectIds)).length) { anyActionable = true; break; }
   }
   if (!anyActionable) return null;
   const req = await prisma.approvalRequest.create({
@@ -417,7 +438,7 @@ export async function startApproval(
   const entityRef: EntityRef = { id: req.id, entityType: ref.entityType, entityId: ref.entityId, projectId: ref.projectId };
   // AI actions: the requester is also the intended approver, so include them in the "approval
   // needed" notice — otherwise a self-proposed action lands silently and looks like nothing happened.
-  const status = await routeFrom(entityRef, workflow, 1, actorId, {}, ref.entityType === 'AI_ACTION');
+  const status = await routeFrom(entityRef, workflow, 1, actorId, {}, ref.entityType === 'AI_ACTION', extraProjectIds);
   // Receipt to the requester that their item is now under review (only if it didn't auto-approve).
   if (status === 'PENDING') await emailRequesterUnderReview(entityRef, actorId);
   return req;
@@ -454,7 +475,9 @@ export async function decideApproval(
   const step = req.workflow.steps.find((s) => s.order === req.currentOrder);
   if (!step) throw Conflict('Approval step is missing — the workflow was changed');
 
-  const eligible = await resolveStepApproverIds(step, req.projectId);
+  // AI program plan: a touched project's PM is an eligible approver too (union routing).
+  const extraProjectIds = extraPmProjectIdsFromPayload(req.payload);
+  const eligible = await resolveStepApproverIds(step, req.projectId, extraProjectIds);
   if (!eligible.includes(approverId)) throw Forbidden('You are not an approver for this step');
   const dup = await prisma.approvalDecision.findFirst({ where: { requestId, stepOrder: step.order, approverId } });
   if (dup) throw Conflict('You have already decided on this step');
@@ -476,7 +499,7 @@ export async function decideApproval(
   const passed = step.mode === 'ALL' ? eligible.every((id) => approvals.includes(id)) : approvals.length >= 1;
   if (!passed) return { status: 'PENDING' as const, step: step.order };
 
-  const outcome = await routeFrom(ref, req.workflow, step.order + 1, approverId, opts);
+  const outcome = await routeFrom(ref, req.workflow, step.order + 1, approverId, opts, false, extraProjectIds);
   return { status: outcome };
 }
 
@@ -492,7 +515,7 @@ export async function listMyApprovals(userId: string) {
   for (const r of reqs) {
     const step = r.workflow.steps.find((s) => s.order === r.currentOrder);
     if (!step) continue;
-    const eligible = await resolveStepApproverIds(step, r.projectId);
+    const eligible = await resolveStepApproverIds(step, r.projectId, extraPmProjectIdsFromPayload(r.payload));
     if (!eligible.includes(userId)) continue;
     const [voted, cr, project] = await Promise.all([
       prisma.approvalDecision.findFirst({ where: { requestId: r.id, stepOrder: step.order, approverId: userId } }),

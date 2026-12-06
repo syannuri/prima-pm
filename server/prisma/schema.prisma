@@ -347,6 +347,11 @@ model Tenant {
   // (schedule steps wrapped in a single controlled re-baseline). Multi-step autonomy is more powerful
   // than proposing one action, so it needs its own explicit consent. Default off; still env-gated.
   aiAutopilotEnabled Boolean @default(false)
+  // Program/portfolio autopilot (Phase 3) — a SEPARATE, STRONGER opt-in ON TOP OF aiAutopilotEnabled:
+  // it lets Anett run ONE plan whose steps span several projects of a program, cleared by ONE
+  // approval whose approvers are the UNION of every touched project's PM (+ ADMIN). Default off;
+  // requires aiAutopilotEnabled (which itself requires aiActionsEnabled).
+  aiProgramAutopilotEnabled Boolean @default(false)
   // Proactive AI — a SEPARATE, stronger opt-in still: it lets a scheduled weekly sweep auto-DRAFT a
   // status narrative + predictive flags for every active project (spending on the AI provider with
   // no human click), landing them as PENDING briefings a PM reviews. Default off even when narrative
@@ -1519,6 +1524,8 @@ model Program {
   updatedAt     DateTime  @updatedAt
 
   projects Project[]
+  // Anett program/portfolio autopilot plans anchored to this program (Phase 3).
+  aiPlans  AiActionProposal[]
 
   @@index([tenantId])
 }
@@ -2129,6 +2136,11 @@ model AiActionProposal {
   tenant       Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   projectId    String
   project      Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  // Program/portfolio autopilot (Phase 3): a cross-project plan is ANCHORED at one lead project
+  // (projectId, for FK + the existing per-project surfaces) but scoped to this program; its steps
+  // may touch any of the program's projects. Null for every ordinary single-project proposal.
+  programId    String?
+  program      Program?          @relation(fields: [programId], references: [id], onDelete: SetNull)
   actionType   String            // registry key: CREATE_RISK | UPDATE_TASK_PROGRESS | CREATE_CHANGE_REQUEST | TIDY_SCHEDULE
   params       Json              // validated action parameters, replayed verbatim by the executor
   rationale    String?           // the AI's short justification (advisory, shown to the approver)
@@ -2143,6 +2155,7 @@ model AiActionProposal {
 
   @@index([tenantId])
   @@index([projectId])
+  @@index([programId])
   @@index([status])
 }
 

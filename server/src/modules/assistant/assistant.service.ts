@@ -20,7 +20,7 @@ import { listIssues } from '../issue/issue.service.js';
 import { listAssumptions, listDependencies } from '../raid/raid.service.js';
 import { listRequirements } from '../requirement/requirement.service.js';
 import { listMyApprovals } from '../approval/approval.service.js';
-import { proposeAction, AI_ACTION_TYPES } from '../aiActions/aiActions.service.js';
+import { proposeAction, proposeProgramPlan, AI_ACTION_TYPES } from '../aiActions/aiActions.service.js';
 import { getActionEffectiveness } from '../aiActions/aiActionOutcomes.service.js';
 import { detectConflicts } from '../resource/resourceConflicts.service.js';
 import { runWhatIfAi } from '../forecast/whatif.service.js';
@@ -442,7 +442,7 @@ const PROPOSE_COST_BUDGET_TOOL: AiToolDef = {
 // top of aiActionsEnabled). Like propose_action it does NOT execute: an all-schedule plan applies
 // directly on an unlocked baseline, otherwise the whole plan lands as ONE approval. Each step reuses
 // the SAME shapes as propose_action's action_type/params.
-const PLAN_STEP_TYPE_LIST = AI_ACTION_TYPES.filter((t) => t !== 'EXECUTE_PLAN');
+const PLAN_STEP_TYPE_LIST = AI_ACTION_TYPES.filter((t) => t !== 'EXECUTE_PLAN' && t !== 'EXECUTE_PROGRAM_PLAN');
 const PROPOSE_AUTOPILOT_PLAN_TOOL: AiToolDef = {
   name: 'propose_autopilot_plan',
   description: [
@@ -477,6 +477,48 @@ const PROPOSE_AUTOPILOT_PLAN_TOOL: AiToolDef = {
       },
     },
     required: ['project_code', 'goal', 'steps'],
+    additionalProperties: false,
+  },
+};
+
+// Program/portfolio autopilot (Phase 3) — the ONE tool that stages a plan whose steps span SEVERAL
+// projects of the SAME program, run as one unit (EXECUTE_PROGRAM_PLAN). Exposed only when the caller's
+// tenant opted into aiProgramAutopilotEnabled (on top of aiAutopilotEnabled). Each step targets a
+// project by code; the program is INFERRED from the steps (all must belong to one program). ALWAYS
+// routes to ONE union approval (the PM of every touched project + ADMIN) — never direct-applies.
+const PROPOSE_PROGRAM_PLAN_TOOL: AiToolDef = {
+  name: 'propose_program_plan',
+  description: [
+    'USULKAN sebuah RENCANA PROGRAM/PORTOFOLIO: SATU tujuan lintas-proyek diubah menjadi DAFTAR AKSI BERURUTAN yang menyentuh BEBERAPA proyek dalam SATU program, dijalankan sebagai satu kesatuan. TIDAK langsung dieksekusi tanpa gerbang.',
+    'Gunakan HANYA untuk tujuan yang benar-benar lintas-proyek — mis. "selaraskan jadwal semua proyek program X ke milestone gabungan", "turunkan mitigasi risiko seragam di seluruh program". Untuk satu proyek pakai propose_autopilot_plan.',
+    'ALUR yang benar: kumpulkan bukti dulu (list_projects + get_project_review/portfolio bila relevan) → pastikan semua proyek sasaran berada dalam SATU program → susun rencana berurutan → KONFIRMASI ringkas ke pengguna → baru panggil tool ini.',
+    'Tiap langkah: { project_code, action_type, params, rationale? }. action_type & bentuk params SAMA seperti propose_action (CREATE_RISK/CREATE_CHANGE_REQUEST/TIDY_SCHEDULE/REASSIGN_MANPOWER/RESCHEDULE_TASK/EDIT_DEPENDENCY/CREATE_TASK/ADD_WBS_PACKAGE/CREATE_COST_ITEM/GENERATE_COST_BUDGET). TIDAK boleh menyusun rencana di dalam rencana.',
+    'BATASAN: 1–24 langkah; SEMUA project_code harus milik SATU program yang sama; tiap langkah harus valid sendiri dan MERUJUK entitas yang SUDAH ADA pada proyeknya.',
+    'GERBANG: rencana program SELALU lewat SATU approval yang approver-nya gabungan PM tiap proyek tersentuh (+ ADMIN). Langkah jadwal pada proyek AKTIF diterapkan via controlled re-baseline per-proyek setelah disetujui. Uang tidak pernah dibuat.',
+  ].join('\n'),
+  input_schema: {
+    type: 'object',
+    properties: {
+      goal: { type: 'string', description: 'Kalimat singkat tujuan rencana lintas-proyek.' },
+      steps: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 24,
+        description: 'Langkah berurutan. Tiap item: { project_code, action_type, params, rationale? }.',
+        items: {
+          type: 'object',
+          properties: {
+            project_code: { type: 'string', description: 'Kode proyek sasaran langkah ini (dari list_projects). Harus satu program dengan langkah lain.' },
+            action_type: { type: 'string', enum: [...PLAN_STEP_TYPE_LIST] },
+            params: { type: 'object', description: 'Parameter sesuai action_type (lihat propose_action).' },
+            rationale: { type: 'string', description: 'Alasan singkat langkah ini.' },
+          },
+          required: ['project_code', 'action_type', 'params'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['goal', 'steps'],
     additionalProperties: false,
   },
 };
@@ -560,6 +602,15 @@ async function callerAutopilotEnabled(): Promise<boolean> {
   return tenant?.aiAutopilotEnabled === true;
 }
 
+// Whether the CALLER's tenant has opted into PROGRAM/PORTFOLIO autopilot (cross-project plans) — a
+// SEPARATE, strongest opt-in on top of aiAutopilotEnabled. Governs the propose_program_plan tool.
+async function callerProgramAutopilotEnabled(): Promise<boolean> {
+  const tid = getTenantStore()?.tenantId;
+  if (!tid) return true; // single-tenant deploy: env gate alone governs
+  const tenant = await prisma.tenant.findUnique({ where: { id: tid }, select: { aiProgramAutopilotEnabled: true } });
+  return tenant?.aiProgramAutopilotEnabled === true;
+}
+
 // Whether the assistant is usable for the caller right now: global env gate + the caller tenant's
 // opt-in. Drives the client's show/hide of the AI assistant launcher.
 export async function assistantAvailable(): Promise<boolean> {
@@ -582,6 +633,13 @@ export async function assistantActionsAvailable(): Promise<boolean> {
 export async function assistantAutopilotAvailable(): Promise<boolean> {
   if (!aiEnabled()) return false;
   return (await callerActionsEnabled()) && (await callerAutopilotEnabled());
+}
+
+// Whether Anett may compose PROGRAM/PORTFOLIO autopilot plans for the caller — env + actions +
+// autopilot + the separate aiProgramAutopilotEnabled opt-in. Drives the client's capability flag.
+export async function assistantProgramAutopilotAvailable(): Promise<boolean> {
+  if (!aiEnabled()) return false;
+  return (await callerActionsEnabled()) && (await callerAutopilotEnabled()) && (await callerProgramAutopilotEnabled());
 }
 
 // A proposal Anett staged during a turn (surfaced to the client so it can show a "view in Approvals"
@@ -718,6 +776,7 @@ function stepLabel(name: string, code: string, en: boolean): string {
     case 'propose_wbs_package': return en ? 'Drafting a WBS package' : 'Menyusun paket WBS';
     case 'propose_cost_budget': return en ? 'Building the cost budget' : 'Menyusun budget biaya';
     case 'propose_autopilot_plan': return en ? 'Composing an autopilot plan' : 'Menyusun rencana otopilot';
+    case 'propose_program_plan': return en ? 'Composing a program plan' : 'Menyusun rencana program';
     case 'get_action_effectiveness': return en ? 'Checking the action track record' : 'Memeriksa rekam jejak aksi';
     case 'remember': return en ? 'Saving a memory' : 'Menyimpan ingatan';
     case 'forget': return en ? 'Removing a memory' : 'Menghapus ingatan';
@@ -734,10 +793,9 @@ function makeExecuteTool(ctx: { userId: string; role: Role; proposals: ProposedR
     // the user may name the project (or a word from its name), or the case/spacing differs. Try, in
     // order: exact code (case-insensitive) → exact name (case-insensitive) → a UNIQUE partial match
     // on code or name. Ambiguous partials return null (safer to say "not found" than guess wrong).
-    const resolveId = (): string | null => {
-      const raw = typeof args.project_code === 'string' ? args.project_code.trim() : '';
-      if (!raw) return null;
-      const q = raw.toLowerCase();
+    const resolveCode = (raw: string): string | null => {
+      const q = raw.trim().toLowerCase();
+      if (!q) return null;
       const byCodeExact = ctx.projectsSummary.find((p) => p.code.toLowerCase() === q);
       if (byCodeExact) return byCodeExact.id;
       const byNameExact = ctx.projectsSummary.filter((p) => p.name.toLowerCase() === q);
@@ -745,6 +803,7 @@ function makeExecuteTool(ctx: { userId: string; role: Role; proposals: ProposedR
       const partial = ctx.projectsSummary.filter((p) => p.code.toLowerCase().includes(q) || p.name.toLowerCase().includes(q));
       return partial.length === 1 ? partial[0].id : null;
     };
+    const resolveId = (): string | null => resolveCode(typeof args.project_code === 'string' ? args.project_code : '');
     switch (name) {
       case 'list_projects': {
         // Return code + NAME + status (not just codes) so the model can map a project the user
@@ -1015,6 +1074,46 @@ function makeExecuteTool(ctx: { userId: string; role: Role; proposals: ProposedR
           return JSON.stringify({ error: err instanceof AppError ? err.message : 'Gagal mengajukan rencana otopilot.' });
         }
       }
+      case 'propose_program_plan': {
+        if (ctx.role === 'VIEWER') return JSON.stringify({ error: 'Peran read-only tidak dapat mengusulkan perubahan.' });
+        const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+        const rawSteps = Array.isArray(args.steps) ? (args.steps as Record<string, unknown>[]) : [];
+        if (rawSteps.length === 0) return JSON.stringify({ error: 'Rencana program butuh minimal satu langkah.' });
+        // Resolve each step's project_code → id (bounded to the accessible set), mapping onto the
+        // server program-plan step shape.
+        const steps: { projectId: string; actionType: string; params: unknown; rationale?: string }[] = [];
+        const unresolved: string[] = [];
+        for (const s of rawSteps) {
+          const code = typeof s?.project_code === 'string' ? s.project_code.trim() : '';
+          const pid = resolveCode(code);
+          if (!pid) { unresolved.push(code || '(kosong)'); continue; }
+          steps.push({
+            projectId: pid,
+            actionType: typeof s?.action_type === 'string' ? s.action_type : '',
+            params: s?.params,
+            rationale: typeof s?.rationale === 'string' ? s.rationale : undefined,
+          });
+        }
+        if (unresolved.length) return JSON.stringify({ error: `Proyek tidak ditemukan/dapat diakses: ${[...new Set(unresolved)].join(', ')}.` });
+        // Every touched project must belong to ONE program and none may be CLOSED.
+        const touchedIds = [...new Set(steps.map((s) => s.projectId))];
+        const projs = await prisma.project.findMany({ where: { id: { in: touchedIds } }, select: { code: true, status: true, programId: true } });
+        const closed = projs.filter((p) => p.status === 'CLOSED').map((p) => p.code);
+        if (closed.length) return JSON.stringify({ error: `Proyek sudah ditutup (read-only): ${closed.join(', ')}.` });
+        if (projs.some((p) => !p.programId)) return JSON.stringify({ error: 'Semua proyek dalam rencana harus tergabung dalam sebuah program.' });
+        const programIds = [...new Set(projs.map((p) => p.programId).filter((x): x is string => Boolean(x)))];
+        if (programIds.length !== 1) return JSON.stringify({ error: 'Semua langkah harus menuju proyek dalam SATU program yang sama.' });
+        try {
+          const { routed } = await proposeProgramPlan({ programId: programIds[0], goal, steps, rationale: goal || null }, ctx.userId);
+          ctx.proposals.push({ actionType: 'EXECUTE_PROGRAM_PLAN', projectCode: '', routed, applied: false, goal, steps: steps.length });
+          const message = routed
+            ? `Rencana program (${steps.length} langkah, ${touchedIds.length} proyek) diajukan untuk SATU approval gabungan — seluruh rencana berjalan sebagai satu kesatuan setelah disetujui.`
+            : 'Rencana tersimpan namun belum ada approver yang bisa dituju — minta admin mengatur workflow AI action.';
+          return JSON.stringify({ ok: true, routed, steps: steps.length, projects: touchedIds.length, message });
+        } catch (err) {
+          return JSON.stringify({ error: err instanceof AppError ? err.message : 'Gagal mengajukan rencana program.' });
+        }
+      }
       case 'get_portfolio_attention': {
         const { items } = await getPortfolioAttention(ctx.userId, ctx.role);
         return JSON.stringify({ items: items.map((i) => ({ code: i.code, name: i.name, score: i.score, health: i.health, reasons: i.reasons })) });
@@ -1211,8 +1310,12 @@ export async function askAssistant(userId: string, role: Role, messages: Assista
   const actionsEnabled = role !== 'VIEWER' && (await callerActionsEnabled());
   // Autopilot (multi-step) rides on top of the action gate + its own opt-in.
   const autopilotEnabled = actionsEnabled && (await callerAutopilotEnabled());
+  // Program/portfolio autopilot (Phase 3) rides on top of the autopilot gate + its own opt-in.
+  const programAutopilotEnabled = autopilotEnabled && (await callerProgramAutopilotEnabled());
   const tools = actionsEnabled
-    ? [...TOOLS, PROPOSE_ACTION_TOOL, PROPOSE_WBS_PACKAGE_TOOL, PROPOSE_COST_BUDGET_TOOL, ACTION_EFFECTIVENESS_TOOL, ...(autopilotEnabled ? [PROPOSE_AUTOPILOT_PLAN_TOOL] : [])]
+    ? [...TOOLS, PROPOSE_ACTION_TOOL, PROPOSE_WBS_PACKAGE_TOOL, PROPOSE_COST_BUDGET_TOOL, ACTION_EFFECTIVENESS_TOOL,
+        ...(autopilotEnabled ? [PROPOSE_AUTOPILOT_PLAN_TOOL] : []),
+        ...(programAutopilotEnabled ? [PROPOSE_PROGRAM_PLAN_TOOL] : [])]
     : TOOLS;
   const actionNote = actionsEnabled
     ? (en
@@ -1223,6 +1326,11 @@ export async function askAssistant(userId: string, role: Role, messages: Assista
     ? (en
         ? '\n\nAUTOPILOT: for a MULTI-STEP goal (e.g. "prepare this project for activation", "recover the slip", "fix the review findings"), gather evidence first (read data + get_project_review when relevant), then stage ONE ordered plan via propose_autopilot_plan instead of many single actions. Confirm the plan with the user before submitting. When asked to review AND fix, run get_project_review first, present the findings, THEN offer a remediation plan built from them.'
         : '\n\nOTOPILOT: untuk tujuan MULTI-LANGKAH (mis. "siapkan proyek ini untuk aktivasi", "pulihkan slip", "beresi temuan review"), kumpulkan bukti dulu (baca data + get_project_review bila relevan), lalu ajukan SATU rencana berurutan via propose_autopilot_plan alih-alih banyak aksi tunggal. Konfirmasi rencana ke pengguna sebelum mengajukan. Bila diminta review SEKALIGUS perbaiki, jalankan get_project_review dulu, sampaikan temuannya, BARU tawarkan rencana perbaikan yang disusun dari temuan itu.')
+    : '';
+  const programAutopilotNote = programAutopilotEnabled
+    ? (en
+        ? '\n\nPROGRAM AUTOPILOT: for a truly CROSS-PROJECT goal spanning several projects of ONE program (e.g. "align every project in program X to the combined milestone", "roll a uniform mitigation across the program"), gather evidence first, confirm all target projects belong to the SAME program, then stage ONE plan via propose_program_plan (each step tagged with its project_code). It ALWAYS goes through ONE union approval. For a single project use propose_autopilot_plan instead.'
+        : '\n\nOTOPILOT PROGRAM: untuk tujuan yang benar-benar LINTAS-PROYEK mencakup beberapa proyek dalam SATU program (mis. "selaraskan semua proyek program X ke milestone gabungan", "terapkan mitigasi seragam se-program"), kumpulkan bukti dulu, pastikan semua proyek sasaran dalam SATU program yang sama, lalu ajukan SATU rencana via propose_program_plan (tiap langkah diberi project_code-nya). SELALU lewat SATU approval gabungan. Untuk satu proyek, pakai propose_autopilot_plan.')
     : '';
 
   // Cross-session memory — inject what Anett remembers (bounded), and expose remember/forget, only
@@ -1265,8 +1373,8 @@ export async function askAssistant(userId: string, role: Role, messages: Assista
   const rh = roleHints[role];
   const roleNote = rh ? `\n\n${en ? rh.en : rh.id}` : '';
   const volatileSystem = en
-    ? `${actionNote}${autopilotNote}${memoryNote}${contextNote}${personaNote}${memoryBlock}${roleNote}\n\nProjects the user can access (codes): ${accessibleCodes || '(none)'}.`
-    : `${actionNote}${autopilotNote}${memoryNote}${contextNote}${personaNote}${memoryBlock}${roleNote}\n\nProyek yang dapat diakses pengguna (kode): ${accessibleCodes || '(tidak ada)'}.`;
+    ? `${actionNote}${autopilotNote}${programAutopilotNote}${memoryNote}${contextNote}${personaNote}${memoryBlock}${roleNote}\n\nProjects the user can access (codes): ${accessibleCodes || '(none)'}.`
+    : `${actionNote}${autopilotNote}${programAutopilotNote}${memoryNote}${contextNote}${personaNote}${memoryBlock}${roleNote}\n\nProyek yang dapat diakses pengguna (kode): ${accessibleCodes || '(tidak ada)'}.`;
   // RAG v2 Phase 3: auto-ground on retrieved chunks. When armed (AI_RAG_GROUNDING + Voyage), fetch the
   // top chunks for the latest question and inject them as a THIRD, uncached system segment (it changes
   // per turn → no cache breakpoint, keeping the stable/volatile breakpoints intact). '' when dormant →
